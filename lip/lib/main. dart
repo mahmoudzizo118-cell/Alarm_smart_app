@@ -1,0 +1,141 @@
+import 'dart:math';
+import 'package:flutter/material.dart';
+
+void main() => runApp(const SmartAlarmApp());
+
+class SmartAlarmApp extends StatelessWidget {
+  const SmartAlarmApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'المنبه الذكي',
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: Colors.indigo,
+        brightness: Brightness.dark,
+      ),
+      home: const Directionality(
+        textDirection: TextDirection.rtl,
+        child: HomeScreen(),
+      ),
+    );
+  }
+}
+
+class AlarmItem {
+  String title;
+  String time;
+  bool isEnabled;
+  bool requireMath;
+
+  AlarmItem({
+    required this.title,
+    required this.time,
+    this.isEnabled = true,
+    this.requireMath = false,
+  });
+}
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  int _currentIndex = 0;
+
+  final List<AlarmItem> _alarms = [
+    AlarmItem(title: 'صلاة الفجر', time: '05:10 ص', isEnabled: true, requireMath: true),
+    AlarmItem(title: 'صلاة الظهر', time: '12:00 م', isEnabled: true, requireMath: false),
+    AlarmItem(title: 'صلاة العصر', time: '02:40 م', isEnabled: true, requireMath: false),
+    AlarmItem(title: 'صلاة المغرب', time: '05:00 م', isEnabled: true, requireMath: false),
+    AlarmItem(title: 'صلاة العشاء', time: '06:25 م', isEnabled: true, requireMath: false),
+  ];
+
+  final List> _chatMessages = [
+    {
+      'sender': 'bot',
+      'text': 'أهلاً بك! اكتبلي أي ميعاد أو مهمة في يومك (مثلاً: "فكرني بالتمرين الساعة 6") وهضيفها فوراً في جدولك.'
+    }
+  ];
+
+  final TextEditingController _chatController = TextEditingController();
+
+  void _openMathChallenge(String alarmTitle) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: MathChallengeScreen(alarmTitle: alarmTitle),
+        ),
+      ),
+    );
+  }
+
+  void _handleChatSubmit() {
+    final text = _chatController.text.trim();
+    if (text.isEmpty) return;
+
+    setState(() {
+      _chatMessages.add({'sender': 'user', 'text': text});
+      _alarms.add(AlarmItem(
+        title: text,
+        time: 'تذكير يومي',
+        isEnabled: true,
+        requireMath: text.contains('فجر') || text.contains('مسائل'),
+      ));
+      _chatMessages.add({
+        'sender': 'bot',
+        'text': 'تمت إضافة "$text" إلى قائمة المنبهات والتذكيرات بنجاح ✅'
+      });
+    });
+    _chatController.clear();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      _buildAlarmsTab(),
+      _buildAzkarTab(),
+      _buildChatTab(),
+    ];
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('المنبه الذكي والأذكار'),
+        centerTitle: true,
+      ),
+      body: pages[_currentIndex],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _currentIndex,
+        onDestinationSelected: (i) => setState(() => _currentIndex = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.alarm), label: 'المنبهات'),
+          NavigationDestination(icon: Icon(Icons.menu_book), label: 'الأذكار'),
+          NavigationDestination(icon: Icon(Icons.chat), label: 'جدول اليوم'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAlarmsTab() {
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        Card(
+          color: Colors.indigo.shade900,
+          child: ListTile(
+            leading: const Icon(Icons.calculate, size: 32, color: Colors.amber),
+            title: const Text('تجربة منبه الفجر (5 مسائل صعبة)'),
+            subtitle: const Text('اضغط هنا لاختبار تحدي إيقاف المنبه الآن'),
+            trailing: ElevatedButton(
+              onPressed: () => _openMathChallenge('منبه الفجر'),
+              child: const Text('تجربة'),
+            ),
+          ),
+        ),
+        const
