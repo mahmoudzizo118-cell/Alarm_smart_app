@@ -56,7 +56,7 @@ class _HomeScreenState extends State<HomeScreen> {
     AlarmItem(title: 'صلاة العشاء', time: '06:25 م', isEnabled: true, requireMath: false),
   ];
 
-  final List> _chatMessages = [
+  final _chatMessages = [
     {
       'sender': 'bot',
       'text': 'أهلاً بك! اكتبلي أي ميعاد أو مهمة في يومك (مثلاً: "فكرني بالتمرين الساعة 6") وهضيفها فوراً في جدولك.'
