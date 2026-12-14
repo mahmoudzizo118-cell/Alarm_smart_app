@@ -26,6 +26,8 @@ jobs:
       - name: Create Flutter Project and Copy Code
         run: |
           flutter create --platforms=android temp_app
+ sed -i 's/android:label="temp_app"/android:label="منبه زينهم"/g' temp_app/android/app/src/main/AndroidManifest.xml
+
           if [ -f "lib/main.dart" ]; then cp lib/main.dart temp_app/lib/main.dart; fi
           if [ -f "pubspec.yaml" ]; then cp pubspec.yaml temp_app/pubspec.yaml; fi
 
