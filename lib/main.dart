@@ -5,6 +5,26 @@ import 'package:flutter/services.dart';
 
 void main() => runApp(const SmartAlarmApp());
 
+class ActiveAlarmInfo {
+  final String title;
+  final bool requireMath;
+
+  const ActiveAlarmInfo({
+    required this.title,
+    required this.requireMath,
+  });
+}
+
+class ChatMessage {
+  final String sender;
+  final String text;
+
+  const ChatMessage({
+    required this.sender,
+    required this.text,
+  });
+}
+
 class AlarmBridge {
   static const MethodChannel _channel = MethodChannel('zienhom/alarm');
 
@@ -51,11 +71,14 @@ class AlarmBridge {
     } catch (_) {}
   }
 
-  static Future?> getActiveAlarm() async {
+  static Future<ActiveAlarmInfo?> getActiveAlarm() async {
     try {
       final res = await _channel.invokeMethod('getActiveAlarm');
       if (res is Map) {
-        return res.cast<String, dynamic>();
+        return ActiveAlarmInfo(
+          title: res['title']?.toString() ?? 'منبه زينهم',
+          requireMath: res['requireMath'] == true,
+        );
       }
     } catch (_) {}
     return null;
@@ -80,7 +103,7 @@ class AlarmBridge {
   ) {
     _channel.setMethodCallHandler((MethodCall call) async {
       if (call.method == 'onAlarmTriggered' && call.arguments is Map) {
-        final args = (call.arguments as Map).cast<String, dynamic>();
+        final args = call.arguments as Map;
         final title = args['title']?.toString() ?? 'منبه زينهم';
         final requireMath = args['requireMath'] == true;
         handler(title, requireMath);
@@ -143,7 +166,7 @@ class AlarmItem {
         'requireMath': requireMath,
       };
 
-  static AlarmItem fromJson(Map<String, dynamic> json) => AlarmItem(
+  static AlarmItem fromMap(Map json) => AlarmItem(
         id: (json['id'] as num?)?.toInt() ?? 1,
         title: json['title']?.toString() ?? 'منبه',
         hour: (json['hour'] as num?)?.toInt() ?? 6,
@@ -172,11 +195,11 @@ class _HomeScreenState extends State<HomeScreen> {
     AlarmItem(id: 5, title: 'صلاة العشاء', hour: 18, minute: 25, isEnabled: true, requireMath: false),
   ];
 
-  final List> _chatMessages = [
-    {
-      'sender': 'bot',
-      'text': 'أهلاً بك في منبه زينهم! اكتبلي أي ميعاد أو مهمة (مثلاً: "فكرني بالتمرين الساعة 6 مساء") وهضيفها وأظبط صوتها فوراً.'
-    }
+  final List<ChatMessage> _chatMessages = [
+    const ChatMessage(
+      sender: 'bot',
+      text: 'أهلاً بك في منبه زينهم! اكتبلي أي ميعاد أو مهمة (مثلاً: "فكرني بالتمرين الساعة 6 مساء") وهضيفها وأظبط صوتها فوراً.',
+    ),
   ];
 
   final TextEditingController _chatController = TextEditingController();
@@ -193,17 +216,28 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  @override
+  void dispose() {
+    _chatController.dispose();
+    super.dispose();
+  }
+
   Future<void> _initAlarms() async {
     await AlarmBridge.requestPermissions();
     final saved = await AlarmBridge.loadAlarmsJson();
     if (saved != null) {
       try {
-        final decoded = jsonDecode(saved) as List;
-        final loaded = decoded
-            .map((e) => AlarmItem.fromJson((e as Map).cast<String, dynamic>()))
-            .toList();
-        if (mounted && loaded.isNotEmpty) {
-          setState(() => _alarms = loaded);
+        final decoded = jsonDecode(saved);
+        if (decoded is List) {
+          final loaded = <AlarmItem>[];
+          for (final item in decoded) {
+            if (item is Map) {
+              loaded.add(AlarmItem.fromMap(item));
+            }
+          }
+          if (mounted && loaded.isNotEmpty) {
+            setState(() => _alarms = loaded);
+          }
         }
       } catch (_) {}
     }
@@ -214,8 +248,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final active = await AlarmBridge.getActiveAlarm();
     if (active != null && mounted) {
       _openAlarmScreen(
-        title: active['title']?.toString() ?? 'منبه زينهم',
-        requireMath: active['requireMath'] == true,
+        title: active.title,
+        requireMath: active.requireMath,
         startSound: false,
       );
     }
@@ -442,12 +476,14 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     setState(() {
-      _chatMessages.add({'sender': 'user', 'text': text});
+      _chatMessages.add(ChatMessage(sender: 'user', text: text));
       _alarms.add(newAlarm);
-      _chatMessages.add({
-        'sender': 'bot',
-        'text': 'تمت إضافة "$text" وضبط صوت المنبه الساعة ${newAlarm.formattedTime} ✅'
-      });
+      _chatMessages.add(
+        ChatMessage(
+          sender: 'bot',
+          text: 'تمت إضافة "$text" وضبط صوت المنبه الساعة ${newAlarm.formattedTime} ✅',
+        ),
+      );
     });
     _chatController.clear();
     await _persistAlarms();
@@ -576,7 +612,7 @@ class _HomeScreenState extends State<HomeScreen> {
             itemCount: _chatMessages.length,
             itemBuilder: (context, index) {
               final msg = _chatMessages[index];
-              final isUser = msg['sender'] == 'user';
+              final isUser = msg.sender == 'user';
               return Align(
                 alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
                 child: Container(
@@ -586,7 +622,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     color: isUser ? Colors.indigo : Colors.grey.shade800,
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: Text(msg['text']!),
+                  child: Text(msg.text),
                 ),
               );
             },
@@ -694,6 +730,12 @@ class _MathChallengeScreenState extends State<MathChallengeScreen> {
   void initState() {
     super.initState();
     _generateQuestion();
+  }
+
+  @override
+  void dispose() {
+    _answerController.dispose();
+    super.dispose();
   }
 
   void _generateQuestion() {
