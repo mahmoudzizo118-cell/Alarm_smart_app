@@ -26,10 +26,554 @@ jobs:
       - name: Create Flutter Project and Copy Code
         run: |
           flutter create --platforms=android temp_app
- sed -i 's/android:label="temp_app"/android:label="منبه زينهم"/g' temp_app/android/app/src/main/AndroidManifest.xml
-
           if [ -f "lib/main.dart" ]; then cp lib/main.dart temp_app/lib/main.dart; fi
           if [ -f "pubspec.yaml" ]; then cp pubspec.yaml temp_app/pubspec.yaml; fi
+
+      - name: Configure Android Alarm and App Name
+        run: |
+          python3 << 'PYEOF'
+          import glob, os, re
+
+          manifest_path = "temp_app/android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = f.read()
+
+          manifest = re.sub(r'android:label="[^"]*"', 'android:label="منبه زينهم"', manifest, count=1)
+
+          perms = (
+              '    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n'
+              '    <uses-permission android:name="android.permission.VIBRATE"/>\n'
+              '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>\n'
+              '    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>\n'
+              '    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>\n'
+          )
+          manifest = manifest.replace("<application", perms + "    <application", 1)
+
+          components = (
+              '        <receiver android:name=".AlarmReceiver" android:exported="false" />\n'
+              '        <service android:name=".AlarmService" android:exported="false" android:foregroundServiceType="mediaPlayback" />\n'
+          )
+          manifest = manifest.replace("</application>", components + "    </application>", 1)
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(manifest)
+
+          matches = glob.glob("temp_app/android/app/src/main/kotlin/**/MainActivity.kt", recursive=True)
+          if not matches:
+              raise SystemExit("MainActivity.kt not found")
+          main_kt_path = matches[0]
+          pkg_dir = os.path.dirname(main_kt_path)
+
+          with open(main_kt_path, "r", encoding="utf-8") as f:
+              old_main = f.read()
+          m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", old_main, re.MULTILINE)
+          if not m:
+              raise SystemExit("Package name not found")
+          pkg = m.group(1)
+
+          alarm_service_kt = r"""package __PKG__
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.os.VibratorManager
+
+          class AlarmService : Service() {
+              private var mediaPlayer: MediaPlayer? = null
+              private var vibrator: Vibrator? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              companion object {
+                  const val CHANNEL_ID = "zienhom_alarm_channel_v1"
+                  const val NOTIF_ID = 7001
+                  const val ACTION_START = "ACTION_START_ALARM"
+                  const val ACTION_STOP = "ACTION_STOP_ALARM"
+                  const val EXTRA_TITLE = "alarm_title"
+                  const val EXTRA_REQUIRE_MATH = "require_math"
+                  const val EXTRA_LAUNCH_ACTIVITY = "launch_activity"
+
+                  @Volatile
+                  var isRinging: Boolean = false
+                  @Volatile
+                  var activeTitle: String = ""
+                  @Volatile
+                  var activeRequireMath: Boolean = false
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopAlarmInternal()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val title = intent?.getStringExtra(EXTRA_TITLE) ?: "منبه زينهم"
+                  val requireMath = intent?.getBooleanExtra(EXTRA_REQUIRE_MATH, false) ?: false
+                  val launchUi = intent?.getBooleanExtra(EXTRA_LAUNCH_ACTIVITY, true) ?: true
+
+                  isRinging = true
+                  activeTitle = title
+                  activeRequireMath = requireMath
+
+                  createNotificationChannel()
+                  val notification = buildAlarmNotification(title, requireMath)
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(
+                          NOTIF_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                      )
+                  } else {
+                      startForeground(NOTIF_ID, notification)
+                  }
+
+                  acquireWakeLock()
+                  startSound()
+                  startVibration()
+
+                  if (launchUi) {
+                      try {
+                          val launchIntent = Intent(this, MainActivity::class.java).apply {
+                              this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                  Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                  Intent.FLAG_ACTIVITY_CLEAR_TOP
+                              putExtra(EXTRA_TITLE, title)
+                              putExtra(EXTRA_REQUIRE_MATH, requireMath)
+                              putExtra("from_alarm", true)
+                          }
+                          startActivity(launchIntent)
+                      } catch (_: Exception) {
+                      }
+                  }
+
+                  return START_STICKY
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                          val channel = NotificationChannel(
+                              CHANNEL_ID,
+                              "منبه زينهم",
+                              NotificationManager.IMPORTANCE_HIGH
+                          ).apply {
+                              description = "تنبيهات ورنين منبه زينهم"
+                              setSound(null, null)
+                              enableVibration(false)
+                              lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                          }
+                          manager.createNotificationChannel(channel)
+                      }
+                  }
+              }
+
+              private fun buildAlarmNotification(title: String, requireMath: Boolean): Notification {
+                  val fullScreenIntent = Intent(this, MainActivity::class.java).apply {
+                      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                          Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                          Intent.FLAG_ACTIVITY_CLEAR_TOP
+                      putExtra(EXTRA_TITLE, title)
+                      putExtra(EXTRA_REQUIRE_MATH, requireMath)
+                      putExtra("from_alarm", true)
+                  }
+                  val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val fullScreenPendingIntent = PendingIntent.getActivity(this, 99001, fullScreenIntent, piFlags)
+
+                  val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, CHANNEL_ID)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this).setPriority(Notification.PRIORITY_MAX)
+                  }
+
+                  return builder
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle(title)
+                      .setContentText(if (requireMath) "اضغط لحل 5 مسائل وإيقاف المنبه" else "المنبه يرن الآن - اضغط للإيقاف")
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setVisibility(Notification.VISIBILITY_PUBLIC)
+                      .setOngoing(true)
+                      .setAutoCancel(false)
+                      .setContentIntent(fullScreenPendingIntent)
+                      .setFullScreenIntent(fullScreenPendingIntent, true)
+                      .build()
+              }
+
+              private fun acquireWakeLock() {
+                  try {
+                      if (wakeLock == null) {
+                          val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                          wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zienhom:alarm_wakelock")
+                      }
+                      if (wakeLock?.isHeld == false) {
+                          wakeLock?.acquire(10 * 60 * 1000L)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun startSound() {
+                  stopSound()
+                  val candidates = listOf(
+                      RingtoneManager.TYPE_ALARM,
+                      RingtoneManager.TYPE_RINGTONE,
+                      RingtoneManager.TYPE_NOTIFICATION
+                  )
+                  for (type in candidates) {
+                      try {
+                          val uri = RingtoneManager.getDefaultUri(type) ?: continue
+                          val player = MediaPlayer().apply {
+                              setAudioAttributes(
+                                  AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_ALARM)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                      .build()
+                              )
+                              setDataSource(this@AlarmService, uri)
+                              isLooping = true
+                              prepare()
+                              start()
+                          }
+                          mediaPlayer = player
+                          return
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun stopSound() {
+                  try { mediaPlayer?.stop() } catch (_: Exception) {}
+                  try { mediaPlayer?.release() } catch (_: Exception) {}
+                  mediaPlayer = null
+              }
+
+              private fun startVibration() {
+                  try {
+                      val pattern = longArrayOf(0, 800, 400, 800, 400)
+                      val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                          vm.defaultVibrator
+                      } else {
+                          @Suppress("DEPRECATION")
+                          getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                      }
+                      vibrator = vib
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                      } else {
+                          @Suppress("DEPRECATION")
+                          vib.vibrate(pattern, 0)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun stopVibration() {
+                  try { vibrator?.cancel() } catch (_: Exception) {}
+                  vibrator = null
+              }
+
+              private fun stopAlarmInternal() {
+                  isRinging = false
+                  activeTitle = ""
+                  activeRequireMath = false
+                  stopSound()
+                  stopVibration()
+                  try {
+                      if (wakeLock?.isHeld == true) wakeLock?.release()
+                  } catch (_: Exception) {}
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                          stopForeground(STOP_FOREGROUND_REMOVE)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          stopForeground(true)
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              override fun onDestroy() {
+                  stopAlarmInternal()
+                  super.onDestroy()
+              }
+          }
+          """
+
+          alarm_receiver_kt = r"""package __PKG__
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import java.util.Calendar
+
+          class AlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val title = intent.getStringExtra(AlarmService.EXTRA_TITLE) ?: "منبه زينهم"
+                  val requireMath = intent.getBooleanExtra(AlarmService.EXTRA_REQUIRE_MATH, false)
+                  val id = intent.getIntExtra("alarm_id", -1)
+                  val hour = intent.getIntExtra("alarm_hour", -1)
+                  val minute = intent.getIntExtra("alarm_minute", -1)
+
+                  val serviceIntent = Intent(context, AlarmService::class.java).apply {
+                      action = AlarmService.ACTION_START
+                      putExtra(AlarmService.EXTRA_TITLE, title)
+                      putExtra(AlarmService.EXTRA_REQUIRE_MATH, requireMath)
+                      putExtra(AlarmService.EXTRA_LAUNCH_ACTIVITY, true)
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      context.startForegroundService(serviceIntent)
+                  } else {
+                      context.startService(serviceIntent)
+                  }
+
+                  if (id >= 0 && hour >= 0 && minute >= 0) {
+                      AlarmScheduler.scheduleDaily(context, id, title, hour, minute, requireMath, true)
+                  }
+              }
+          }
+
+          object AlarmScheduler {
+              fun scheduleDaily(
+                  context: Context,
+                  id: Int,
+                  title: String,
+                  hour: Int,
+                  minute: Int,
+                  requireMath: Boolean,
+                  forceNextDay: Boolean = false
+              ) {
+                  val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+                  val intent = Intent(context, AlarmReceiver::class.java).apply {
+                      putExtra(AlarmService.EXTRA_TITLE, title)
+                      putExtra(AlarmService.EXTRA_REQUIRE_MATH, requireMath)
+                      putExtra("alarm_id", id)
+                      putExtra("alarm_hour", hour)
+                      putExtra("alarm_minute", minute)
+                  }
+                  val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val pendingIntent = PendingIntent.getBroadcast(context, id, intent, piFlags)
+
+                  val cal = Calendar.getInstance().apply {
+                      set(Calendar.HOUR_OF_DAY, hour)
+                      set(Calendar.MINUTE, minute)
+                      set(Calendar.SECOND, 0)
+                      set(Calendar.MILLISECOND, 0)
+                      if (forceNextDay || timeInMillis <= System.currentTimeMillis()) {
+                          add(Calendar.DAY_OF_YEAR, 1)
+                      }
+                  }
+
+                  val showIntent = Intent(context, MainActivity::class.java)
+                  val showPendingIntent = PendingIntent.getActivity(context, id, showIntent, piFlags)
+                  val info = AlarmManager.AlarmClockInfo(cal.timeInMillis, showPendingIntent)
+
+                  try {
+                      alarmManager.setAlarmClock(info, pendingIntent)
+                  } catch (_: SecurityException) {
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pendingIntent)
+                          } else {
+                              alarmManager.set(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pendingIntent)
+                          }
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              fun cancel(context: Context, id: Int) {
+                  val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val intent = Intent(context, AlarmReceiver::class.java)
+                  val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val pendingIntent = PendingIntent.getBroadcast(context, id, intent, piFlags)
+                  alarmManager.cancel(pendingIntent)
+                  pendingIntent.cancel()
+              }
+          }
+          """
+
+          main_activity_kt = r"""package __PKG__
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.WindowManager
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val CHANNEL = "zienhom/alarm"
+              private val PREFS_NAME = "zienhom_prefs"
+              private val KEY_ALARMS = "alarms_json"
+              private var methodChannel: MethodChannel? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                      setShowWhenLocked(true)
+                      setTurnScreenOn(true)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      window.addFlags(
+                          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                              WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                      )
+                  }
+                  if (intent?.getBooleanExtra("from_alarm", false) == true || AlarmService.isRinging) {
+                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  }
+              }
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+                  methodChannel = ch
+
+                  ch.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "scheduleAlarm" -> {
+                              val id = call.argument<Int>("id") ?: 0
+                              val title = call.argument<String>("title") ?: "منبه زينهم"
+                              val hour = call.argument<Int>("hour") ?: 0
+                              val minute = call.argument<Int>("minute") ?: 0
+                              val requireMath = call.argument<Boolean>("requireMath") ?: false
+                              AlarmScheduler.scheduleDaily(this, id, title, hour, minute, requireMath, false)
+                              result.success(true)
+                          }
+                          "cancelAlarm" -> {
+                              val id = call.argument<Int>("id") ?: 0
+                              AlarmScheduler.cancel(this, id)
+                              result.success(true)
+                          }
+                          "startAlarmNow" -> {
+                              val title = call.argument<String>("title") ?: "منبه الفجر"
+                              val requireMath = call.argument<Boolean>("requireMath") ?: true
+                              val launchUi = call.argument<Boolean>("launchUi") ?: false
+                              val svc = Intent(this, AlarmService::class.java).apply {
+                                  action = AlarmService.ACTION_START
+                                  putExtra(AlarmService.EXTRA_TITLE, title)
+                                  putExtra(AlarmService.EXTRA_REQUIRE_MATH, requireMath)
+                                  putExtra(AlarmService.EXTRA_LAUNCH_ACTIVITY, launchUi)
+                              }
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                  startForegroundService(svc)
+                              } else {
+                                  startService(svc)
+                              }
+                              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                              result.success(true)
+                          }
+                          "stopAlarm" -> {
+                              AlarmService.isRinging = false
+                              val svc = Intent(this, AlarmService::class.java).apply {
+                                  action = AlarmService.ACTION_STOP
+                              }
+                              try {
+                                  startService(svc)
+                              } catch (_: Exception) {
+                                  stopService(Intent(this, AlarmService::class.java))
+                              }
+                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                              result.success(true)
+                          }
+                          "getActiveAlarm" -> {
+                              if (AlarmService.isRinging) {
+                                  result.success(
+                                      mapOf(
+                                          "title" to AlarmService.activeTitle,
+                                          "requireMath" to AlarmService.activeRequireMath
+                                      )
+                                  )
+                              } else {
+                                  result.success(null)
+                              }
+                          }
+                          "requestPermissions" -> {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                  if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2001)
+                                  }
+                              }
+                              result.success(true)
+                          }
+                          "saveAlarms" -> {
+                              val json = call.argument<String>("json") ?: "[]"
+                              getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                  .edit()
+                                  .putString(KEY_ALARMS, json)
+                                  .apply()
+                              result.success(true)
+                          }
+                          "loadAlarms" -> {
+                              val json = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                  .getString(KEY_ALARMS, null)
+                              result.success(json)
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  if (intent.getBooleanExtra("from_alarm", false) || AlarmService.isRinging) {
+                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      val title = intent.getStringExtra(AlarmService.EXTRA_TITLE)
+                          ?: if (AlarmService.activeTitle.isNotEmpty()) AlarmService.activeTitle else "منبه زينهم"
+                      val requireMath = if (intent.hasExtra(AlarmService.EXTRA_REQUIRE_MATH)) {
+                          intent.getBooleanExtra(AlarmService.EXTRA_REQUIRE_MATH, false)
+                      } else {
+                          AlarmService.activeRequireMath
+                      }
+                      methodChannel?.invokeMethod(
+                          "onAlarmTriggered",
+                          mapOf("title" to title, "requireMath" to requireMath)
+                      )
+                  }
+              }
+          }
+          """
+
+          with open(os.path.join(pkg_dir, "AlarmService.kt"), "w", encoding="utf-8") as f:
+              f.write(alarm_service_kt.replace("__PKG__", pkg))
+          with open(os.path.join(pkg_dir, "AlarmReceiver.kt"), "w", encoding="utf-8") as f:
+              f.write(alarm_receiver_kt.replace("__PKG__", pkg))
+          with open(main_kt_path, "w", encoding="utf-8") as f:
+              f.write(main_activity_kt.replace("__PKG__", pkg))
+
+          print("Configured Android alarm files in package:", pkg)
+          PYEOF
 
       - name: Build APK
         working-directory: temp_app
